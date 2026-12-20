@@ -1,0 +1,157 @@
+"use client";
+
+import { Suspense, useEffect, useState } from "react";
+import { useParams } from "next/navigation";
+import Link from "next/link";
+import { ArrowLeft } from "lucide-react";
+import { supabase } from "@/lib/supabase";
+import { DailyValuation, AnnualSummary5Y, FinancialStatement } from "@/lib/types";
+import { getTierBorder, TierPill } from "@/components/TierBadge";
+import ValuationCharts from "@/components/ValuationCharts";
+import DcfCalculator from "@/components/DcfCalculator";
+
+function StockDetailContent() {
+  const params = useParams<{ symbol?: string | string[] }>();
+  const rawSymbol = Array.isArray(params?.symbol) ? params.symbol[0] : params?.symbol;
+  const symbol = rawSymbol ? decodeURIComponent(String(rawSymbol)) : "";
+
+  const [latest, setLatest] = useState<DailyValuation | null>(null);
+  const [series, setSeries] = useState<AnnualSummary5Y[]>([]);
+  const [stmts, setStmts] = useState<FinancialStatement[]>([]);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    if (!symbol) {
+      setLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+
+    async function load() {
+      setLoading(true);
+      const [{ data: vals }, { data: s5y }, { data: fs }] = await Promise.all([
+        supabase
+          .from("daily_valuations")
+          .select("*")
+          .eq("symbol", symbol)
+          .order("as_of_date", { ascending: false })
+          .limit(1),
+        supabase
+          .from("annual_summary_5y")
+          .select("*")
+          .eq("symbol", symbol)
+          .order("period_end", { ascending: true }),
+        supabase
+          .from("financial_statements")
+          .select("*")
+          .eq("symbol", symbol)
+          .order("period_end", { ascending: false })
+          .limit(8),
+      ]);
+
+      if (cancelled) return;
+
+      setLatest((vals?.[0] as DailyValuation) || null);
+      setSeries((s5y as AnnualSummary5Y[]) || []);
+      setStmts((fs as FinancialStatement[]) || []);
+      setLoading(false);
+    }
+
+    load();
+    return () => {
+      cancelled = true;
+    };
+  }, [symbol]);
+
+  if (loading) return <div className="py-12 text-center text-slate-400">Loading {symbol}...</div>;
+  if (!latest) return <div className="py-12 text-center text-rose-400">No valuation data found for {symbol}.</div>;
+
+  const tiers = latest.color_tiers || {};
+  const cards = [
+    ["Market Price", latest.market_price != null ? `LKR ${latest.market_price.toFixed(2)}` : "—", null],
+    ["TTM EPS", latest.ttm_eps?.toFixed(2) ?? "—", null],
+    ["NAV / Share", latest.nav_per_share?.toFixed(2) ?? "—", null],
+    ["P/E Ratio", latest.pe?.toFixed(2) ?? "—", tiers.pe],
+    ["P/BV Ratio", latest.pbv?.toFixed(2) ?? "—", tiers.pbv],
+    ["ROE %", latest.roe_pct != null ? `${latest.roe_pct.toFixed(1)}%` : "—", tiers.roe_pct],
+    ["Debt / Equity", latest.debt_to_equity?.toFixed(2) ?? "—", tiers.debt_to_equity],
+    ["Current Ratio", latest.current_ratio?.toFixed(2) ?? "—", tiers.current_ratio],
+    ["FCF / Share", latest.fcf_per_share?.toFixed(2) ?? "—", tiers.fcf_per_share],
+  ] as const;
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <Link href="/" className="mb-2 inline-flex items-center gap-1 text-xs text-slate-400 hover:text-white">
+            <ArrowLeft className="h-3.5 w-3.5" /> Back to Screener
+          </Link>
+          <h1 className="text-3xl font-bold text-white">{latest.symbol}</h1>
+          <p className="text-xs text-slate-400">
+            CSV Price Match: <span className="text-slate-200">{latest.symbol_matched_in_csv ?? latest.symbol}</span> · As of{" "}
+            <span className="text-slate-200">{latest.as_of_date}</span> · Consolidated Group Figures
+          </p>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+        {cards.map(([label, val, tier]) => (
+          <div key={label} className={`rounded-xl border border-slate-800 border-l-4 p-4 ${getTierBorder(tier)}`}>
+            <div className="flex items-center justify-between gap-1">
+              <span className="text-[11px] uppercase tracking-wider text-slate-400">{label}</span>
+              <TierPill tier={tier} />
+            </div>
+            <div className="mt-2 text-xl font-bold text-white">{val}</div>
+          </div>
+        ))}
+      </div>
+
+      <ValuationCharts data={series} />
+
+      <DcfCalculator fcfPerShare={latest.fcf_per_share} marketPrice={latest.market_price} />
+
+      <div className="overflow-x-auto rounded-xl border border-slate-800 bg-slate-900">
+        <div className="border-b border-slate-800 px-4 py-3 text-sm font-semibold text-white">
+          Financial Statements Breakdown
+        </div>
+        <table className="w-full text-left text-xs">
+          <thead className="bg-slate-950/60 uppercase text-slate-400">
+            <tr>
+              <th className="px-4 py-2.5">Period End</th>
+              <th className="px-4 py-2.5">Type</th>
+              <th className="px-4 py-2.5 text-right">Revenue (LKR M)</th>
+              <th className="px-4 py-2.5 text-right">PAT (LKR M)</th>
+              <th className="px-4 py-2.5 text-right">EPS</th>
+              <th className="px-4 py-2.5 text-right">NAV / Sh</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-800/70">
+            {stmts.map((s, idx) => (
+              <tr key={`${s.period_end}-${idx}`} className="hover:bg-slate-800/40">
+                <td className="px-4 py-2.5 font-medium text-white">{s.period_end}</td>
+                <td className="px-4 py-2.5 text-slate-400">{s.statement_type ?? "GROUP"}</td>
+                <td className="px-4 py-2.5 text-right font-mono">
+                  {s.revenue != null ? (s.revenue / 1e6).toFixed(2) : "—"}
+                </td>
+                <td className="px-4 py-2.5 text-right font-mono">
+                  {s.pat_equity_holders != null ? (s.pat_equity_holders / 1e6).toFixed(2) : "—"}
+                </td>
+                <td className="px-4 py-2.5 text-right font-mono">{s.eps?.toFixed(2) ?? "—"}</td>
+                <td className="px-4 py-2.5 text-right font-mono">{s.nav_per_share?.toFixed(2) ?? "—"}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+export default function StockDetailPage() {
+  return (
+    <Suspense fallback={<div className="py-12 text-center text-slate-400">Loading stock details...</div>}>
+      <StockDetailContent />
+    </Suspense>
+  );
+}
