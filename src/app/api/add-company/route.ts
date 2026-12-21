@@ -166,13 +166,11 @@ export async function POST(req: Request) {
         ? `${process.env.GITHUB_REPO_OWNER}/${process.env.GITHUB_REPO_NAME}`
         : process.env.GITHUB_REPO_NAME);
     const workflow =
-      process.env.GITHUB_WORKFLOW_FILE ||
-      process.env.GITHUB_WORKFLOW ||
-      "add_cse_company.yml";
+      process.env.GITHUB_WORKFLOW_FILE || process.env.GITHUB_WORKFLOW;
 
-    if (!token || !repo) {
+    if (!token || !repo || !workflow) {
       return NextResponse.json(
-        { error: "Missing GITHUB_TOKEN or GitHub repository env vars." },
+        { error: "Missing GITHUB_TOKEN, GitHub repository, or workflow env vars." },
         { status: 500 }
       );
     }
@@ -201,7 +199,7 @@ export async function POST(req: Request) {
       const errText = await ghRes.text();
       return NextResponse.json(
         { error: `GitHub API error: ${errText}` },
-        { status: ghRes.status }
+        { status: 500 }
       );
     }
 
