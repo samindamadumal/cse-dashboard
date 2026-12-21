@@ -9,6 +9,7 @@ import { DailyValuation, AnnualSummary5Y, FinancialStatement } from "@/lib/types
 import { getTierBorder, TierPill } from "@/components/TierBadge";
 import ValuationCharts from "@/components/ValuationCharts";
 import DcfCalculator from "@/components/DcfCalculator";
+import CompanyNotes from "@/components/CompanyNotes";
 
 function StockDetailContent() {
   const params = useParams<{ symbol?: string | string[] }>();
@@ -108,6 +109,8 @@ function StockDetailContent() {
       </div>
 
       <ValuationCharts data={series} />
+
+      <CompanyNotes symbol={symbol} />
 
       <DcfCalculator fcfPerShare={latest.fcf_per_share} marketPrice={latest.market_price} />
 
