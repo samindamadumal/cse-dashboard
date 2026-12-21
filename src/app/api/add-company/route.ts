@@ -1,36 +1,110 @@
 import { NextResponse } from "next/server";
+import { createClient } from "@supabase/supabase-js";
+
+const supabase = createClient(
+  process.env.NEXT_PUBLIC_SUPABASE_URL!,
+  process.env.SUPABASE_SERVICE_ROLE_KEY!
+);
+
+function mapCseSector(rawSector?: string | null): string {
+  const s = (rawSector || "").trim();
+  if (!s) return "Diversified Financials";
+  return s;
+}
+
+async function fetchCseCompanyMeta(symbol: string): Promise<{ name: string; sector: string }> {
+  const fallbackShort = symbol.split(".")[0] || symbol;
+  try {
+    const res = await fetch("https://www.cse.lk/api/companyInfoSummery", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ symbol }),
+      cache: "no-store",
+    });
+
+    if (res.ok) {
+      const json = await res.json();
+      const info = json?.reqSymbolInfo ?? json ?? {};
+      const name =
+        info?.name ||
+        info?.companyName ||
+        info?.securityName ||
+        fallbackShort;
+      const sector = mapCseSector(
+        info?.gicsIndustryGroup ||
+          info?.sector ||
+          info?.industry ||
+          info?.symbolSector
+      );
+      return { name: String(name).trim(), sector };
+    }
+  } catch {
+    // Fall back gracefully if CSE endpoint blocks or times out
+  }
+
+  return { name: fallbackShort, sector: "Diversified Financials" };
+}
 
 export async function POST(req: Request) {
   try {
-    const { symbol, sector } = await req.json();
+    const body = await req.json();
+    const rawSymbol = typeof body?.symbol === "string" ? body.symbol.trim().toUpperCase() : "";
 
-    if (!symbol || !sector) {
+    if (!rawSymbol) {
+      return NextResponse.json({ error: "CSE symbol is required." }, { status: 400 });
+    }
+
+    const meta = await fetchCseCompanyMeta(rawSymbol);
+    const sector =
+      typeof body?.sector === "string" && body.sector.trim()
+        ? body.sector.trim()
+        : meta.sector;
+    const shortCode = rawSymbol.split(".")[0] || rawSymbol;
+
+    const { error: dbError } = await supabase.from("companies").upsert(
+      {
+        symbol: rawSymbol,
+        short_code: shortCode,
+        name: meta.name,
+        sector,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: "symbol" }
+    );
+
+    if (dbError) {
       return NextResponse.json(
-        { error: "Symbol and sector are required." },
-        { status: 400 }
+        { error: `Supabase companies upsert failed: ${dbError.message}` },
+        { status: 500 }
       );
     }
 
-    const owner = process.env.GITHUB_REPO_OWNER!;
-    const repo = process.env.GITHUB_REPO_NAME!;
-    const workflow = process.env.GITHUB_WORKFLOW_FILE!;
-    const token = process.env.GITHUB_TOKEN!;
+    const token = process.env.GITHUB_TOKEN;
+    const repo = process.env.GITHUB_REPO || "samindamadumal/cse-dashboard";
+    const workflow = process.env.GITHUB_WORKFLOW || "sync-cse.yml";
+
+    if (!token) {
+      return NextResponse.json(
+        { error: "Missing GITHUB_TOKEN in environment variables." },
+        { status: 500 }
+      );
+    }
 
     const ghRes = await fetch(
-      `https://api.github.com/repos/${owner}/${repo}/actions/workflows/${workflow}/dispatches`,
+      `https://api.github.com/repos/${repo}/actions/workflows/${workflow}/dispatches`,
       {
         method: "POST",
         headers: {
-          Accept: "application/vnd.github+json",
           Authorization: `Bearer ${token}`,
+          Accept: "application/vnd.github+json",
           "X-GitHub-Api-Version": "2022-11-28",
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
           ref: "main",
           inputs: {
-            symbol: symbol.trim().toUpperCase(),
-            sector: sector.trim().toUpperCase(),
+            symbol: rawSymbol,
+            sector,
           },
         }),
       }
@@ -45,11 +119,13 @@ export async function POST(req: Request) {
     }
 
     return NextResponse.json({
-      ok: true,
-      message: `Triggered sync workflow for ${symbol.toUpperCase()} (${sector.toUpperCase()}). It will appear in Supabase in ~60–90 seconds.`,
+      symbol: rawSymbol,
+      name: meta.name,
+      sector,
+      message: `Triggered sync workflow for ${rawSymbol} (${meta.name} · ${sector}). It will appear in Supabase in ~60-90 seconds.`,
     });
-  } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : "Internal server error";
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Unexpected error";
     return NextResponse.json({ error: message }, { status: 500 });
   }
 }
