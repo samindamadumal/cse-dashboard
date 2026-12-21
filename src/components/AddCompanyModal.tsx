@@ -47,9 +47,7 @@ export default function AddCompanyModal({
 
   const [watchedSymbol, setWatchedSymbol] = useState<string | null>(null);
   const [watchState, setWatchState] = useState<SyncWatchState>("idle");
-  const [actionsUrl, setActionsUrl] = useState<string>(
-    "https://github.com/samindamadumal/Saminda/actions"
-  );
+  const [actionsUrl, setActionsUrl] = useState<string>("");
 
   useEffect(() => {
     setMounted(true);
@@ -276,7 +274,7 @@ export default function AddCompanyModal({
                 )}
                 <span>{status}</span>
               </div>
-              {watchedSymbol && (
+              {watchedSymbol && actionsUrl && (
                 <a
                   href={actionsUrl}
                   target="_blank"
