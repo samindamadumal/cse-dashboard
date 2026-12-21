@@ -1,159 +1,452 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import Link from "next/link";
+import { Plus, RotateCcw, Search, Sparkles, Trash2 } from "lucide-react";
 import { supabase } from "@/lib/supabase";
 import { Company, DailyValuation } from "@/lib/types";
-import { getRatioBoxClass, RatioKey } from "@/lib/ratioColors";
+import { getRatioTier } from "@/lib/sectorBenchmarks";
+import { getTierBorder, TierPill } from "@/components/TierBadge";
 
-type PeerRow = DailyValuation & { sector: string };
+const STORAGE_KEY = "cse_compare_symbols_v1";
 
-type MetricConfig = {
-  label: string;
-  format: (r: PeerRow) => string;
-  ratioKey?: RatioKey;
-  getRawValue?: (r: PeerRow) => number | null | undefined;
+type PeerRow = DailyValuation & {
+  companyName?: string | null;
+  sector?: string | null;
 };
 
-export default function ComparePage() {
-  const [rows, setRows] = useState<PeerRow[]>([]);
+function matchesLocalAiQuery(row: PeerRow, query: string): boolean {
+  const q = query.trim().toLowerCase();
+  if (!q) return true;
+
+  const pe = row.pe ?? Infinity;
+  const pbv = row.pbv ?? Infinity;
+  const roe = row.roe_pct ?? -Infinity;
+  const fcf = row.fcf_per_share ?? -Infinity;
+  const de = row.debt_to_equity ?? Infinity;
+  const sector = (row.sector || "").toLowerCase();
+  const symbol = row.symbol.toLowerCase();
+  const name = (row.companyName || "").toLowerCase();
+
+  const clauses = q.split(/\band\b|,/).map((c) => c.trim()).filter(Boolean);
+
+  return clauses.every((clause) => {
+    if (clause.includes("bank") && !sector.includes("bank")) return false;
+    if (clause.includes("plantation") && !sector.includes("plantation") && !sector.includes("food")) return false;
+    if (clause.includes("manufactur") && !sector.includes("manufactur") && !sector.includes("consumer")) return false;
+
+    const numMatch = clause.match(/(-?\d+(?:\.\d+)?)/);
+    const num = numMatch ? Number(numMatch[1]) : null;
+
+    if (clause.includes("p/e") || clause.includes("pe")) {
+      if (num == null) return true;
+      if (/(under|below|less|lower|<|<=)/.test(clause)) return pe <= num;
+      if (/(over|above|greater|>|>=)/.test(clause)) return pe >= num;
+    }
+    if (clause.includes("p/bv") || clause.includes("pbv")) {
+      if (num == null) return true;
+      if (/(under|below|less|lower|<|<=)/.test(clause)) return pbv <= num;
+      if (/(over|above|greater|>|>=)/.test(clause)) return pbv >= num;
+    }
+    if (clause.includes("roe")) {
+      if (num == null) return true;
+      if (/(under|below|less|lower|<|<=)/.test(clause)) return roe <= num;
+      if (/(over|above|greater|>|>=)/.test(clause)) return roe >= num;
+    }
+    if (clause.includes("fcf")) {
+      if (num == null) return true;
+      if (/(under|below|less|lower|<|<=)/.test(clause)) return fcf <= num;
+      if (/(over|above|greater|>|>=)/.test(clause)) return fcf >= num;
+    }
+    if (clause.includes("debt")) {
+      if (num == null) return true;
+      if (/(under|below|less|lower|<|<=)/.test(clause)) return de <= num;
+      if (/(over|above|greater|>|>=)/.test(clause)) return de >= num;
+    }
+
+    return symbol.includes(clause) || name.includes(clause) || sector.includes(clause);
+  });
+}
+
+export default function ComparePeersPage() {
+  const [allRows, setAllRows] = useState<PeerRow[]>([]);
+  const [selectedSymbols, setSelectedSymbols] = useState<string[]>([]);
+  const [hydrated, setHydrated] = useState(false);
+  const [loading, setLoading] = useState(true);
+
+  const [pickerSymbol, setPickerSymbol] = useState("");
+  const [aiQuery, setAiQuery] = useState("");
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiMatchedSymbols, setAiMatchedSymbols] = useState<string[] | null>(null);
+  const [aiNote, setAiNote] = useState<string | null>(null);
 
   useEffect(() => {
-    async function load() {
-      const [{ data: companies }, { data: valuations }] = await Promise.all([
-        supabase.from("companies").select("*"),
+    try {
+      const raw = window.localStorage.getItem(STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          setSelectedSymbols(parsed.map((s) => String(s).toUpperCase()));
+        }
+      }
+    } catch {
+      // Ignore storage errors
+    } finally {
+      setHydrated(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(selectedSymbols));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [selectedSymbols, hydrated]);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    async function loadScreenerData() {
+      setLoading(true);
+      const [{ data: vals }, { data: comps }] = await Promise.all([
         supabase
           .from("daily_valuations")
           .select("*")
           .order("as_of_date", { ascending: false }),
+        supabase.from("companies").select("symbol, name, sector"),
       ]);
 
-      const sectorMap = new Map<string, string>();
-      (companies as Company[] | null)?.forEach((c) => {
-        sectorMap.set(c.symbol, c.sector);
-      });
+      if (cancelled) return;
 
-      const map = new Map<string, PeerRow>();
-      (valuations as DailyValuation[] | null)?.forEach((v) => {
-        if (!map.has(v.symbol)) {
-          map.set(v.symbol, {
-            ...v,
-            sector: sectorMap.get(v.symbol) || "DEFAULT",
+      const compMap = new Map<string, { name?: string | null; sector?: string | null }>();
+      for (const c of (comps as Company[]) || []) {
+        compMap.set(c.symbol.toUpperCase(), { name: c.name, sector: c.sector });
+      }
+
+      // Deduplicate to latest row per symbol (main screener universe)
+      const latestBySymbol = new Map<string, PeerRow>();
+      for (const row of (vals as DailyValuation[]) || []) {
+        const key = row.symbol.toUpperCase();
+        if (!latestBySymbol.has(key)) {
+          const meta = compMap.get(key);
+          latestBySymbol.set(key, {
+            ...row,
+            companyName: meta?.name ?? null,
+            sector: meta?.sector ?? (row as unknown as { sector?: string }).sector ?? null,
           });
         }
+      }
+
+      const merged = Array.from(latestBySymbol.values()).sort((a, b) =>
+        a.symbol.localeCompare(b.symbol)
+      );
+      setAllRows(merged);
+
+      // Seed default comparison list only on first visit when storage had no saved list
+      setSelectedSymbols((prev) => {
+        if (prev.length > 0) return prev;
+        const savedRaw = window.localStorage.getItem(STORAGE_KEY);
+        if (savedRaw !== null) return prev;
+        return merged.slice(0, 4).map((r) => r.symbol);
       });
 
-      setRows(Array.from(map.values()));
+      setLoading(false);
     }
-    load();
+
+    loadScreenerData();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
-  const metrics: MetricConfig[] = [
-    {
-      label: "Market Price (LKR)",
-      format: (r) => r.market_price?.toFixed(2) ?? "—",
-    },
-    {
-      label: "TTM EPS",
-      format: (r) => r.ttm_eps?.toFixed(2) ?? "—",
-    },
-    {
-      label: "NAV / Share",
-      format: (r) => r.nav_per_share?.toFixed(2) ?? "—",
-    },
-    {
-      label: "P/E",
-      ratioKey: "pe",
-      getRawValue: (r) => r.pe,
-      format: (r) => r.pe?.toFixed(2) ?? "—",
-    },
-    {
-      label: "P/BV",
-      ratioKey: "pbv",
-      getRawValue: (r) => r.pbv,
-      format: (r) => r.pbv?.toFixed(2) ?? "—",
-    },
-    {
-      label: "ROE %",
-      ratioKey: "roe_pct",
-      getRawValue: (r) => r.roe_pct,
-      format: (r) => (r.roe_pct != null ? `${r.roe_pct.toFixed(1)}%` : "—"),
-    },
-    {
-      label: "Debt / Equity",
-      ratioKey: "debt_to_equity",
-      getRawValue: (r) => r.debt_to_equity,
-      format: (r) => r.debt_to_equity?.toFixed(2) ?? "—",
-    },
-    {
-      label: "Current Ratio",
-      ratioKey: "current_ratio",
-      getRawValue: (r) => r.current_ratio,
-      format: (r) => r.current_ratio?.toFixed(2) ?? "—",
-    },
-    {
-      label: "FCF / Share",
-      ratioKey: "fcf_per_share",
-      getRawValue: (r) => r.fcf_per_share,
-      format: (r) => r.fcf_per_share?.toFixed(2) ?? "—",
-    },
-  ];
+  const rowBySymbol = useMemo(() => {
+    const map = new Map<string, PeerRow>();
+    for (const r of allRows) map.set(r.symbol.toUpperCase(), r);
+    return map;
+  }, [allRows]);
+
+  const availableToAdd = useMemo(
+    () => allRows.filter((r) => !selectedSymbols.includes(r.symbol.toUpperCase())),
+    [allRows, selectedSymbols]
+  );
+
+  const comparedRows = useMemo(() => {
+    const base = selectedSymbols
+      .map((sym) => rowBySymbol.get(sym.toUpperCase()))
+      .filter((r): r is PeerRow => Boolean(r));
+
+    if (!aiQuery.trim()) return base;
+    if (aiMatchedSymbols) {
+      const allowed = new Set(aiMatchedSymbols.map((s) => s.toUpperCase()));
+      return base.filter((r) => allowed.has(r.symbol.toUpperCase()));
+    }
+    return base.filter((r) => matchesLocalAiQuery(r, aiQuery));
+  }, [selectedSymbols, rowBySymbol, aiQuery, aiMatchedSymbols]);
+
+  function handleAddToCompare() {
+    const clean = pickerSymbol.trim().toUpperCase();
+    if (!clean) return;
+    setSelectedSymbols((prev) => (prev.includes(clean) ? prev : [...prev, clean]));
+    setPickerSymbol("");
+    setAiMatchedSymbols(null);
+    setAiNote(null);
+  }
+
+  function handleRemoveFromCompare(symbol: string) {
+    const clean = symbol.toUpperCase();
+    setSelectedSymbols((prev) => prev.filter((s) => s !== clean));
+    setAiMatchedSymbols((prev) => (prev ? prev.filter((s) => s !== clean) : null));
+  }
+
+  function handleResetToScreener() {
+    const allSyms = allRows.map((r) => r.symbol.toUpperCase());
+    setSelectedSymbols(allSyms);
+    setAiQuery("");
+    setAiMatchedSymbols(null);
+    setAiNote(null);
+  }
+
+  async function handleAiFilter(e: React.FormEvent) {
+    e.preventDefault();
+    const trimmed = aiQuery.trim();
+    if (!trimmed) {
+      setAiMatchedSymbols(null);
+      setAiNote(null);
+      return;
+    }
+
+    const candidates = selectedSymbols
+      .map((sym) => rowBySymbol.get(sym.toUpperCase()))
+      .filter((r): r is PeerRow => Boolean(r));
+
+    setAiLoading(true);
+    setAiNote(null);
+
+    try {
+      const res = await fetch("/api/ai-filter", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ query: trimmed, stocks: candidates }),
+      });
+
+      if (res.ok) {
+        const data = await res.json();
+        const symbols: string[] | undefined =
+          data?.matchedSymbols ??
+          data?.symbols ??
+          (Array.isArray(data?.rows) ? data.rows.map((x: { symbol: string }) => x.symbol) : undefined);
+
+        if (Array.isArray(symbols)) {
+          setAiMatchedSymbols(symbols.map((s) => String(s).toUpperCase()));
+          setAiNote(`Filtered within your ${candidates.length} compared peers.`);
+          return;
+        }
+      }
+    } catch {
+      // Fall back to local filter below
+    } finally {
+      setAiLoading(false);
+    }
+
+    const localMatches = candidates
+      .filter((r) => matchesLocalAiQuery(r, trimmed))
+      .map((r) => r.symbol.toUpperCase());
+    setAiMatchedSymbols(localMatches);
+    setAiNote("Applied local AI filter within your compared peers.");
+  }
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-bold text-white">Sector Peer Comparison</h1>
-        <p className="text-sm text-slate-400">Side-by-side fundamental ratios across all synced CSE companies.</p>
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-bold tracking-tight text-white sm:text-3xl">
+            Compare Peers
+          </h1>
+          <p className="mt-1 text-xs text-slate-400">
+            Removing a company here only removes it from comparison — your main Screener and Supabase data stay intact.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            value={pickerSymbol}
+            onChange={(e) => setPickerSymbol(e.target.value)}
+            className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white outline-none focus:border-emerald-500"
+          >
+            <option value="">Select company from Screener...</option>
+            {availableToAdd.map((r) => (
+              <option key={r.symbol} value={r.symbol}>
+                {r.symbol} {r.companyName ? `— ${r.companyName}` : ""}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            onClick={handleAddToCompare}
+            disabled={!pickerSymbol}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-emerald-500 disabled:opacity-40"
+          >
+            <Plus className="h-4 w-4" /> Add to Compare
+          </button>
+          <button
+            type="button"
+            onClick={handleResetToScreener}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800"
+          >
+            <RotateCcw className="h-3.5 w-3.5" /> Load All Screener
+          </button>
+        </div>
       </div>
 
-      <div className="overflow-x-auto rounded-xl border border-slate-800 bg-slate-900">
-        <table className="w-full text-left text-sm">
-          <thead className="border-b border-slate-800 bg-slate-950/60 text-xs uppercase text-slate-400">
-            <tr>
-              <th className="px-4 py-3">Metric</th>
-              {rows.map((r) => (
-                <th key={r.symbol} className="px-4 py-3 text-right text-white">
-                  <div>{r.symbol}</div>
-                  <div className="text-[10px] font-normal text-slate-400">{r.sector}</div>
-                </th>
-              ))}
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-slate-800/70">
-            {metrics.map((m) => (
-              <tr key={m.label} className="hover:bg-slate-800/40">
-                <td className="px-4 py-3 font-medium text-slate-300">{m.label}</td>
-                {rows.map((r) => {
-                  const text = m.format(r);
-                  if (!m.ratioKey || !m.getRawValue) {
-                    return (
-                      <td key={r.symbol} className="px-4 py-3 text-right font-mono text-white">
-                        {text}
-                      </td>
-                    );
-                  }
+      {/* AI Filter Bar scoped strictly to compared peers */}
+      <form
+        onSubmit={handleAiFilter}
+        className="flex flex-col gap-2 rounded-xl border border-slate-800 bg-slate-900/80 p-3 sm:flex-row sm:items-center"
+      >
+        <div className="relative flex-1">
+          <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+          <input
+            type="text"
+            value={aiQuery}
+            onChange={(e) => {
+              setAiQuery(e.target.value);
+              if (!e.target.value.trim()) {
+                setAiMatchedSymbols(null);
+                setAiNote(null);
+              }
+            }}
+            placeholder='AI filter peers: e.g. "ROE greater than 15%" or "P/E under 10 and banks"'
+            className="w-full rounded-lg border border-slate-700 bg-slate-950 py-2 pl-9 pr-3 text-xs text-white placeholder-slate-500 outline-none focus:border-emerald-500"
+          />
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="submit"
+            disabled={aiLoading}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            {aiLoading ? "Filtering..." : "AI Filter"}
+          </button>
+          {aiQuery && (
+            <button
+              type="button"
+              onClick={() => {
+                setAiQuery("");
+                setAiMatchedSymbols(null);
+                setAiNote(null);
+              }}
+              className="rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-300 hover:bg-slate-800"
+            >
+              Clear
+            </button>
+          )}
+        </div>
+      </form>
 
-                  const boxClass = getRatioBoxClass(
-                    m.ratioKey,
-                    m.getRawValue(r),
-                    r.sector,
-                    r.color_tiers?.[m.ratioKey]
-                  );
+      {aiNote && (
+        <div className="text-xs text-emerald-300">
+          {aiNote} Showing {comparedRows.length} of {selectedSymbols.length} selected peers.
+        </div>
+      )}
 
-                  return (
-                    <td key={r.symbol} className="px-4 py-3 text-right">
-                      <span
-                        className={`inline-block rounded-md px-2 py-0.5 font-mono text-xs font-semibold ${boxClass}`}
+      {loading ? (
+        <div className="py-12 text-center text-slate-400">Loading peer valuations...</div>
+      ) : comparedRows.length === 0 ? (
+        <div className="rounded-xl border border-slate-800 bg-slate-900 p-8 text-center">
+          <p className="text-sm text-slate-300">No companies match the current comparison view.</p>
+          <p className="mt-1 text-xs text-slate-400">
+            Use <strong>Add to Compare</strong> above to bring companies in from the main Screener, or clear the AI filter.
+          </p>
+        </div>
+      ) : (
+        <div className="overflow-x-auto rounded-xl border border-slate-800 bg-slate-900">
+          <table className="w-full text-left text-xs">
+            <thead className="bg-slate-950/70 uppercase text-slate-400">
+              <tr>
+                <th className="px-4 py-3">Symbol</th>
+                <th className="px-4 py-3">Sector</th>
+                <th className="px-4 py-3 text-right">Price (LKR)</th>
+                <th className="px-4 py-3 text-right">TTM EPS</th>
+                <th className="px-4 py-3 text-right">P/E</th>
+                <th className="px-4 py-3 text-right">P/BV</th>
+                <th className="px-4 py-3 text-right">ROE %</th>
+                <th className="px-4 py-3 text-right">FCF / Sh</th>
+                <th className="px-4 py-3 text-right">Action</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800/70">
+              {comparedRows.map((row) => {
+                const peTier = getRatioTier("pe", row.pe, row.sector) ?? row.color_tiers?.pe;
+                const pbvTier = getRatioTier("pbv", row.pbv, row.sector) ?? row.color_tiers?.pbv;
+                const roeTier = getRatioTier("roe_pct", row.roe_pct, row.sector) ?? row.color_tiers?.roe_pct;
+                const fcfTier =
+                  getRatioTier("fcf_per_share", row.fcf_per_share, row.sector) ??
+                  row.color_tiers?.fcf_per_share;
+
+                return (
+                  <tr key={row.symbol} className="hover:bg-slate-800/40">
+                    <td className="px-4 py-3">
+                      <Link
+                        href={`/stock/${encodeURIComponent(row.symbol)}`}
+                        className="font-semibold text-white hover:text-emerald-400"
                       >
-                        {text}
+                        {row.symbol}
+                      </Link>
+                      {row.companyName && (
+                        <div className="text-[11px] text-slate-400">{row.companyName}</div>
+                      )}
+                    </td>
+                    <td className="px-4 py-3 text-slate-300">{row.sector ?? "—"}</td>
+                    <td className="px-4 py-3 text-right font-mono text-white">
+                      {row.market_price != null ? row.market_price.toFixed(2) : "—"}
+                    </td>
+                    <td className="px-4 py-3 text-right font-mono text-slate-200">
+                      {row.ttm_eps != null ? row.ttm_eps.toFixed(2) : "—"}
+                    </td>
+                    <td className="px-4 py-3 text-right">
+                      <span className={`inline-flex items-center gap-1.5 rounded border px-2 py-0.5 font-mono ${getTierBorder(peTier)}`}>
+                        {row.pe != null ? row.pe.toFixed(2) : "—"}
+                        <TierPill tier={peTier} />
                       </span>
                     </td>
-                  );
-                })}
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
+                    <td className="px-4 py-3 text-right">
+                      <span className={`inline-flex items-center gap-1.5 rounded border px-2 py-0.5 font-mono ${getTierBorder(pbvTier)}`}>
+                        {row.pbv != null ? row.pbv.toFixed(2) : "—"}
+                        <TierPill tier={pbvTier} />
+                      </span>
+                    </td>
+                    <td className="px-4 py-3 text-right">
+                      <span className={`inline-flex items-center gap-1.5 rounded border px-2 py-0.5 font-mono ${getTierBorder(roeTier)}`}>
+                        {row.roe_pct != null ? `${row.roe_pct.toFixed(1)}%` : "—"}
+                        <TierPill tier={roeTier} />
+                      </span>
+                    </td>
+                    <td className="px-4 py-3 text-right">
+                      <span className={`inline-flex items-center gap-1.5 rounded border px-2 py-0.5 font-mono ${getTierBorder(fcfTier)}`}>
+                        {row.fcf_per_share != null ? row.fcf_per_share.toFixed(2) : "—"}
+                        <TierPill tier={fcfTier} />
+                      </span>
+                    </td>
+                    <td className="px-4 py-3 text-right">
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveFromCompare(row.symbol)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-xs font-medium text-rose-300 hover:bg-rose-500/20"
+                        title="Remove from comparison only"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" /> Remove
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
     </div>
   );
 }
