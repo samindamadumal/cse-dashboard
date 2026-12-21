@@ -6,16 +6,60 @@ import { Plus, RotateCcw, Search, Sparkles, Trash2 } from "lucide-react";
 import { supabase } from "@/lib/supabase";
 import { Company, DailyValuation } from "@/lib/types";
 import { getRatioTier } from "@/lib/sectorBenchmarks";
-import { getTierBorder, TierPill } from "@/components/TierBadge";
 
 const STORAGE_KEY = "cse_compare_symbols_v1";
 
-type PeerRow = DailyValuation & {
+type Tier = "STRONG" | "FAIR" | "CAUTION";
+
+type ExtendedValuation = DailyValuation & {
   companyName?: string | null;
   sector?: string | null;
 };
 
-function matchesLocalAiQuery(row: PeerRow, query: string): boolean {
+function getValuePillClass(tier?: Tier | string | null): string {
+  switch (tier) {
+    case "STRONG":
+      return "border-emerald-500/50 bg-emerald-950/70 text-emerald-300";
+    case "FAIR":
+      return "border-amber-500/50 bg-amber-950/70 text-amber-300";
+    case "CAUTION":
+      return "border-rose-500/50 bg-rose-950/70 text-rose-300";
+    default:
+      return "border-slate-700 bg-slate-900/80 text-slate-300";
+  }
+}
+
+function getDividendYieldTier(yieldPct?: number | null): Tier | null {
+  if (yieldPct == null) return null;
+  if (yieldPct >= 6) return "STRONG";
+  if (yieldPct >= 3) return "FAIR";
+  return "CAUTION";
+}
+
+function getPayoutTier(payoutPct?: number | null): Tier | null {
+  if (payoutPct == null || payoutPct <= 0) return null;
+  if (payoutPct <= 60) return "STRONG";
+  if (payoutPct <= 85) return "FAIR";
+  return "CAUTION";
+}
+
+function ValuePill({
+  value,
+  tier,
+}: {
+  value: string;
+  tier?: Tier | string | null;
+}) {
+  return (
+    <span
+      className={`inline-flex min-w-[64px] items-center justify-center rounded-md border px-2.5 py-1 font-mono text-xs font-semibold ${getValuePillClass(tier)}`}
+    >
+      {value}
+    </span>
+  );
+}
+
+function matchesLocalAiQuery(row: ExtendedValuation, query: string): boolean {
   const q = query.trim().toLowerCase();
   if (!q) return true;
 
@@ -24,44 +68,52 @@ function matchesLocalAiQuery(row: PeerRow, query: string): boolean {
   const roe = row.roe_pct ?? -Infinity;
   const fcf = row.fcf_per_share ?? -Infinity;
   const de = row.debt_to_equity ?? Infinity;
+  const cr = row.current_ratio ?? -Infinity;
   const sector = (row.sector || "").toLowerCase();
   const symbol = row.symbol.toLowerCase();
   const name = (row.companyName || "").toLowerCase();
 
-  const clauses = q.split(/\band\b|,/).map((c) => c.trim()).filter(Boolean);
+  const clauses = q
+    .split(/\band\b|,/)
+    .map((c) => c.trim())
+    .filter(Boolean);
 
   return clauses.every((clause) => {
     if (clause.includes("bank") && !sector.includes("bank")) return false;
-    if (clause.includes("plantation") && !sector.includes("plantation") && !sector.includes("food")) return false;
-    if (clause.includes("manufactur") && !sector.includes("manufactur") && !sector.includes("consumer")) return false;
+    if (
+      clause.includes("plantation") &&
+      !sector.includes("plantation") &&
+      !sector.includes("food")
+    ) {
+      return false;
+    }
 
     const numMatch = clause.match(/(-?\d+(?:\.\d+)?)/);
     const num = numMatch ? Number(numMatch[1]) : null;
 
     if (clause.includes("p/e") || clause.includes("pe")) {
       if (num == null) return true;
-      if (/(under|below|less|lower|<|<=)/.test(clause)) return pe <= num;
-      if (/(over|above|greater|>|>=)/.test(clause)) return pe >= num;
+      return /(under|below|less|lower|<|<=)/.test(clause) ? pe <= num : pe >= num;
     }
     if (clause.includes("p/bv") || clause.includes("pbv")) {
       if (num == null) return true;
-      if (/(under|below|less|lower|<|<=)/.test(clause)) return pbv <= num;
-      if (/(over|above|greater|>|>=)/.test(clause)) return pbv >= num;
+      return /(under|below|less|lower|<|<=)/.test(clause) ? pbv <= num : pbv >= num;
     }
     if (clause.includes("roe")) {
       if (num == null) return true;
-      if (/(under|below|less|lower|<|<=)/.test(clause)) return roe <= num;
-      if (/(over|above|greater|>|>=)/.test(clause)) return roe >= num;
+      return /(under|below|less|lower|<|<=)/.test(clause) ? roe <= num : roe >= num;
     }
     if (clause.includes("fcf")) {
       if (num == null) return true;
-      if (/(under|below|less|lower|<|<=)/.test(clause)) return fcf <= num;
-      if (/(over|above|greater|>|>=)/.test(clause)) return fcf >= num;
+      return /(under|below|less|lower|<|<=)/.test(clause) ? fcf <= num : fcf >= num;
     }
     if (clause.includes("debt")) {
       if (num == null) return true;
-      if (/(under|below|less|lower|<|<=)/.test(clause)) return de <= num;
-      if (/(over|above|greater|>|>=)/.test(clause)) return de >= num;
+      return /(under|below|less|lower|<|<=)/.test(clause) ? de <= num : de >= num;
+    }
+    if (clause.includes("current")) {
+      if (num == null) return true;
+      return /(under|below|less|lower|<|<=)/.test(clause) ? cr <= num : cr >= num;
     }
 
     return symbol.includes(clause) || name.includes(clause) || sector.includes(clause);
@@ -69,7 +121,7 @@ function matchesLocalAiQuery(row: PeerRow, query: string): boolean {
 }
 
 export default function ComparePeersPage() {
-  const [allRows, setAllRows] = useState<PeerRow[]>([]);
+  const [allRows, setAllRows] = useState<ExtendedValuation[]>([]);
   const [selectedSymbols, setSelectedSymbols] = useState<string[]>([]);
   const [hydrated, setHydrated] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -125,16 +177,15 @@ export default function ComparePeersPage() {
         compMap.set(c.symbol.toUpperCase(), { name: c.name, sector: c.sector });
       }
 
-      // Deduplicate to latest row per symbol (main screener universe)
-      const latestBySymbol = new Map<string, PeerRow>();
-      for (const row of (vals as DailyValuation[]) || []) {
+      const latestBySymbol = new Map<string, ExtendedValuation>();
+      for (const row of (vals as ExtendedValuation[]) || []) {
         const key = row.symbol.toUpperCase();
         if (!latestBySymbol.has(key)) {
           const meta = compMap.get(key);
           latestBySymbol.set(key, {
             ...row,
             companyName: meta?.name ?? null,
-            sector: meta?.sector ?? (row as unknown as { sector?: string }).sector ?? null,
+            sector: meta?.sector ?? row.sector ?? null,
           });
         }
       }
@@ -144,12 +195,11 @@ export default function ComparePeersPage() {
       );
       setAllRows(merged);
 
-      // Seed default comparison list only on first visit when storage had no saved list
       setSelectedSymbols((prev) => {
         if (prev.length > 0) return prev;
         const savedRaw = window.localStorage.getItem(STORAGE_KEY);
         if (savedRaw !== null) return prev;
-        return merged.slice(0, 4).map((r) => r.symbol);
+        return merged.map((r) => r.symbol);
       });
 
       setLoading(false);
@@ -162,7 +212,7 @@ export default function ComparePeersPage() {
   }, []);
 
   const rowBySymbol = useMemo(() => {
-    const map = new Map<string, PeerRow>();
+    const map = new Map<string, ExtendedValuation>();
     for (const r of allRows) map.set(r.symbol.toUpperCase(), r);
     return map;
   }, [allRows]);
@@ -175,7 +225,7 @@ export default function ComparePeersPage() {
   const comparedRows = useMemo(() => {
     const base = selectedSymbols
       .map((sym) => rowBySymbol.get(sym.toUpperCase()))
-      .filter((r): r is PeerRow => Boolean(r));
+      .filter((r): r is ExtendedValuation => Boolean(r));
 
     if (!aiQuery.trim()) return base;
     if (aiMatchedSymbols) {
@@ -201,8 +251,7 @@ export default function ComparePeersPage() {
   }
 
   function handleResetToScreener() {
-    const allSyms = allRows.map((r) => r.symbol.toUpperCase());
-    setSelectedSymbols(allSyms);
+    setSelectedSymbols(allRows.map((r) => r.symbol.toUpperCase()));
     setAiQuery("");
     setAiMatchedSymbols(null);
     setAiNote(null);
@@ -219,7 +268,7 @@ export default function ComparePeersPage() {
 
     const candidates = selectedSymbols
       .map((sym) => rowBySymbol.get(sym.toUpperCase()))
-      .filter((r): r is PeerRow => Boolean(r));
+      .filter((r): r is ExtendedValuation => Boolean(r));
 
     setAiLoading(true);
     setAiNote(null);
@@ -236,16 +285,18 @@ export default function ComparePeersPage() {
         const symbols: string[] | undefined =
           data?.matchedSymbols ??
           data?.symbols ??
-          (Array.isArray(data?.rows) ? data.rows.map((x: { symbol: string }) => x.symbol) : undefined);
+          (Array.isArray(data?.rows)
+            ? data.rows.map((x: { symbol: string }) => x.symbol)
+            : undefined);
 
         if (Array.isArray(symbols)) {
           setAiMatchedSymbols(symbols.map((s) => String(s).toUpperCase()));
-          setAiNote(`Filtered within your ${candidates.length} compared peers.`);
+          setAiNote(`Filtered within ${candidates.length} compared peers.`);
           return;
         }
       }
     } catch {
-      // Fall back to local filter below
+      // Fallback below
     } finally {
       setAiLoading(false);
     }
@@ -300,7 +351,6 @@ export default function ComparePeersPage() {
         </div>
       </div>
 
-      {/* AI Filter Bar scoped strictly to compared peers */}
       <form
         onSubmit={handleAiFilter}
         className="flex flex-col gap-2 rounded-xl border border-slate-800 bg-slate-900/80 p-3 sm:flex-row sm:items-center"
@@ -368,22 +418,41 @@ export default function ComparePeersPage() {
               <tr>
                 <th className="px-4 py-3">Symbol</th>
                 <th className="px-4 py-3">Sector</th>
-                <th className="px-4 py-3 text-right">Price (LKR)</th>
+                <th className="px-4 py-3 text-right">Price</th>
                 <th className="px-4 py-3 text-right">TTM EPS</th>
-                <th className="px-4 py-3 text-right">P/E</th>
-                <th className="px-4 py-3 text-right">P/BV</th>
-                <th className="px-4 py-3 text-right">ROE %</th>
-                <th className="px-4 py-3 text-right">FCF / Sh</th>
+                <th className="px-4 py-3 text-right">NAV / Sh</th>
+                <th className="px-4 py-3 text-right">Earn. Yield</th>
+                <th className="px-4 py-3 text-center">P/E</th>
+                <th className="px-4 py-3 text-center">P/BV</th>
+                <th className="px-4 py-3 text-center">ROE %</th>
+                <th className="px-4 py-3 text-center">Debt / Eq</th>
+                <th className="px-4 py-3 text-center">Curr. Ratio</th>
+                <th className="px-4 py-3 text-center">FCF / Sh</th>
+                <th className="px-4 py-3 text-center">Div. Yield</th>
+                <th className="px-4 py-3 text-center">Payout %</th>
                 <th className="px-4 py-3 text-right">Action</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/70">
               {comparedRows.map((row) => {
-                const peTier = getRatioTier("pe", row.pe, row.sector) ?? row.color_tiers?.pe;
-                const pbvTier = getRatioTier("pbv", row.pbv, row.sector) ?? row.color_tiers?.pbv;
-                const roeTier = getRatioTier("roe_pct", row.roe_pct, row.sector) ?? row.color_tiers?.roe_pct;
+                const sector = row.sector;
+                const earningsYield =
+                  row.ttm_eps != null && row.market_price && row.market_price > 0
+                    ? `${((row.ttm_eps / row.market_price) * 100).toFixed(1)}%`
+                    : "—";
+
+                const peTier = getRatioTier("pe", row.pe, sector) ?? row.color_tiers?.pe;
+                const pbvTier = getRatioTier("pbv", row.pbv, sector) ?? row.color_tiers?.pbv;
+                const roeTier =
+                  getRatioTier("roe_pct", row.roe_pct, sector) ?? row.color_tiers?.roe_pct;
+                const deTier =
+                  getRatioTier("debt_to_equity", row.debt_to_equity, sector) ??
+                  row.color_tiers?.debt_to_equity;
+                const crTier =
+                  getRatioTier("current_ratio", row.current_ratio, sector) ??
+                  row.color_tiers?.current_ratio;
                 const fcfTier =
-                  getRatioTier("fcf_per_share", row.fcf_per_share, row.sector) ??
+                  getRatioTier("fcf_per_share", row.fcf_per_share, sector) ??
                   row.color_tiers?.fcf_per_share;
 
                 return (
@@ -396,39 +465,83 @@ export default function ComparePeersPage() {
                         {row.symbol}
                       </Link>
                       {row.companyName && (
-                        <div className="text-[11px] text-slate-400">{row.companyName}</div>
+                        <div className="max-w-[190px] truncate text-[11px] text-slate-400">
+                          {row.companyName}
+                        </div>
                       )}
                     </td>
-                    <td className="px-4 py-3 text-slate-300">{row.sector ?? "—"}</td>
+                    <td className="px-4 py-3 text-slate-300">{sector ?? "—"}</td>
                     <td className="px-4 py-3 text-right font-mono text-white">
                       {row.market_price != null ? row.market_price.toFixed(2) : "—"}
                     </td>
                     <td className="px-4 py-3 text-right font-mono text-slate-200">
                       {row.ttm_eps != null ? row.ttm_eps.toFixed(2) : "—"}
                     </td>
-                    <td className="px-4 py-3 text-right">
-                      <span className={`inline-flex items-center gap-1.5 rounded border px-2 py-0.5 font-mono ${getTierBorder(peTier)}`}>
-                        {row.pe != null ? row.pe.toFixed(2) : "—"}
-                        <TierPill tier={peTier} />
-                      </span>
+                    <td className="px-4 py-3 text-right font-mono text-slate-200">
+                      {row.nav_per_share != null ? row.nav_per_share.toFixed(2) : "—"}
                     </td>
-                    <td className="px-4 py-3 text-right">
-                      <span className={`inline-flex items-center gap-1.5 rounded border px-2 py-0.5 font-mono ${getTierBorder(pbvTier)}`}>
-                        {row.pbv != null ? row.pbv.toFixed(2) : "—"}
-                        <TierPill tier={pbvTier} />
-                      </span>
+                    <td className="px-4 py-3 text-right font-mono text-slate-200">
+                      {earningsYield}
                     </td>
-                    <td className="px-4 py-3 text-right">
-                      <span className={`inline-flex items-center gap-1.5 rounded border px-2 py-0.5 font-mono ${getTierBorder(roeTier)}`}>
-                        {row.roe_pct != null ? `${row.roe_pct.toFixed(1)}%` : "—"}
-                        <TierPill tier={roeTier} />
-                      </span>
+                    <td className="px-4 py-3 text-center">
+                      <ValuePill
+                        value={row.pe != null ? row.pe.toFixed(2) : "—"}
+                        tier={peTier}
+                      />
                     </td>
-                    <td className="px-4 py-3 text-right">
-                      <span className={`inline-flex items-center gap-1.5 rounded border px-2 py-0.5 font-mono ${getTierBorder(fcfTier)}`}>
-                        {row.fcf_per_share != null ? row.fcf_per_share.toFixed(2) : "—"}
-                        <TierPill tier={fcfTier} />
-                      </span>
+                    <td className="px-4 py-3 text-center">
+                      <ValuePill
+                        value={row.pbv != null ? row.pbv.toFixed(2) : "—"}
+                        tier={pbvTier}
+                      />
+                    </td>
+                    <td className="px-4 py-3 text-center">
+                      <ValuePill
+                        value={row.roe_pct != null ? `${row.roe_pct.toFixed(1)}%` : "—"}
+                        tier={roeTier}
+                      />
+                    </td>
+                    <td className="px-4 py-3 text-center">
+                      <ValuePill
+                        value={
+                          row.debt_to_equity != null ? row.debt_to_equity.toFixed(2) : "—"
+                        }
+                        tier={deTier}
+                      />
+                    </td>
+                    <td className="px-4 py-3 text-center">
+                      <ValuePill
+                        value={row.current_ratio != null ? row.current_ratio.toFixed(2) : "—"}
+                        tier={crTier}
+                      />
+                    </td>
+                    <td className="px-4 py-3 text-center">
+                      <ValuePill
+                        value={
+                          row.fcf_per_share != null ? row.fcf_per_share.toFixed(2) : "—"
+                        }
+                        tier={fcfTier}
+                      />
+                    </td>
+                    <td className="px-4 py-3 text-center">
+                      <ValuePill
+                        value={
+                          row.dividend_yield_pct != null
+                            ? `${row.dividend_yield_pct.toFixed(1)}%`
+                            : "—"
+                        }
+                        tier={getDividendYieldTier(row.dividend_yield_pct)}
+                      />
+                    </td>
+                    <td className="px-4 py-3 text-center">
+                      <ValuePill
+                        value={
+                          row.dividend_payout_pct != null
+                            ? `${row.dividend_payout_pct.toFixed(1)}%`
+                            : "—"
+                        }
+                        tier={getPayoutTier(row.dividend_payout_pct)}
+                      />
                     </td>
                     <td className="px-4 py-3 text-right">
                       <button
