@@ -1,7 +1,8 @@
 "use client";
 
-import { useState } from "react";
-import { X } from "lucide-react";
+import { useEffect, useState } from "react";
+import { createPortal } from "react-dom";
+import { Plus, X } from "lucide-react";
 
 interface AddCompanyModalProps {
   open?: boolean;
@@ -10,16 +11,33 @@ interface AddCompanyModalProps {
 }
 
 export default function AddCompanyModal({
-  open = true,
-  onClose = () => {},
+  open: controlledOpen,
+  onClose,
   onSuccess,
 }: AddCompanyModalProps) {
+  const [internalOpen, setInternalOpen] = useState(false);
+  const [mounted, setMounted] = useState(false);
   const [symbol, setSymbol] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  if (!open) return null;
+  useEffect(() => {
+    setMounted(true);
+  }, []);
+
+  const isControlled = controlledOpen !== undefined;
+  const isOpen = isControlled ? controlledOpen : internalOpen;
+
+  function handleClose() {
+    setError(null);
+    setStatus(null);
+    if (isControlled) {
+      onClose?.();
+    } else {
+      setInternalOpen(false);
+    }
+  }
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -53,14 +71,14 @@ export default function AddCompanyModal({
     }
   }
 
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+  const modalContent = isOpen ? (
+    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
       <div className="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-2xl">
         <div className="mb-4 flex items-center justify-between">
           <h2 className="text-lg font-semibold text-white">Sync New CSE Company</h2>
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleClose}
             className="rounded-lg p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
             aria-label="Close modal"
           >
@@ -108,5 +126,20 @@ export default function AddCompanyModal({
         </form>
       </div>
     </div>
+  ) : null;
+
+  return (
+    <>
+      {!isControlled && (
+        <button
+          type="button"
+          onClick={() => setInternalOpen(true)}
+          className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-emerald-500"
+        >
+          <Plus className="h-4 w-4" /> Add Company
+        </button>
+      )}
+      {mounted && modalContent ? createPortal(modalContent, document.body) : null}
+    </>
   );
 }
