@@ -6,21 +6,75 @@ const supabase = createClient(
   process.env.SUPABASE_SERVICE_ROLE_KEY!
 );
 
-function mapCseSector(rawSector?: string | null): string {
-  const s = (rawSector || "").trim();
-  if (!s) return "Diversified Financials";
-  return s;
+const ALLOWED_SECTORS = new Set([
+  "BANKS",
+  "DIVERSIFIED FINANCIALS",
+  "PLANTATION",
+  "FOOD, BEVERAGE & TOBACCO",
+  "MANUFACTURING",
+  "CONSUMER DURABLES & APPAREL",
+  "RETAIL",
+  "CAPITAL GOODS",
+  "DIVERSIFIED CONGLOMERATES",
+  "REAL ESTATE",
+  "HEALTH CARE",
+  "UTILITIES",
+  "TELECOMMUNICATIONS",
+  "ENERGY",
+  "TRANSPORTATION",
+]);
+
+function normalizeSector(rawSector?: string | null): string | null {
+  const s = (rawSector || "").trim().toUpperCase().replace(/\s+/g, " ");
+  if (!s) return null;
+
+  if (s.includes("BANK")) return "BANKS";
+  if (s.includes("DIVERSIFIED FINANCIAL") || s.includes("FINANCIAL SERVICES")) {
+    return "DIVERSIFIED FINANCIALS";
+  }
+  if (s.includes("PLANTATION") || s.includes("TEA") || s.includes("RUBBER")) {
+    return "PLANTATION";
+  }
+  if (s.includes("FOOD") || s.includes("BEVERAGE") || s.includes("TOBACCO")) {
+    return "FOOD, BEVERAGE & TOBACCO";
+  }
+  if (s.includes("MANUFACTUR")) return "MANUFACTURING";
+  if (
+    s.includes("APPAREL") ||
+    s.includes("TEXTILE") ||
+    s.includes("CONSUMER DURABLE")
+  ) {
+    return "CONSUMER DURABLES & APPAREL";
+  }
+  if (s.includes("RETAIL") || s.includes("STAPLES")) return "RETAIL";
+  if (s.includes("CAPITAL GOODS")) return "CAPITAL GOODS";
+  if (s.includes("CONGLOMERATE")) return "DIVERSIFIED CONGLOMERATES";
+  if (s.includes("REAL ESTATE")) return "REAL ESTATE";
+  if (s.includes("HEALTH")) return "HEALTH CARE";
+  if (s.includes("UTILIT")) return "UTILITIES";
+  if (s.includes("TELECOM")) return "TELECOMMUNICATIONS";
+  if (s.includes("ENERGY") || s.includes("OIL")) return "ENERGY";
+  if (s.includes("TRANSPORT") || s.includes("LOGISTIC")) return "TRANSPORTATION";
+
+  return ALLOWED_SECTORS.has(s) ? s : null;
 }
 
-async function fetchCseCompanyMeta(symbol: string): Promise<{ name: string; sector: string }> {
+async function fetchCseCompanyMeta(
+  symbol: string
+): Promise<{ name: string; sector: string | null; detected: boolean }> {
   const fallbackShort = symbol.split(".")[0] || symbol;
   try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 8000);
+
     const res = await fetch("https://www.cse.lk/api/companyInfoSummery", {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({ symbol }),
       cache: "no-store",
+      signal: controller.signal,
     });
+    clearTimeout(timeout);
 
     if (res.ok) {
       const json = await res.json();
@@ -30,35 +84,61 @@ async function fetchCseCompanyMeta(symbol: string): Promise<{ name: string; sect
         info?.companyName ||
         info?.securityName ||
         fallbackShort;
-      const sector = mapCseSector(
+      const mapped = normalizeSector(
         info?.gicsIndustryGroup ||
           info?.sector ||
           info?.industry ||
           info?.symbolSector
       );
-      return { name: String(name).trim(), sector };
+      return {
+        name: String(name).trim() || fallbackShort,
+        sector: mapped,
+        detected: Boolean(mapped),
+      };
     }
   } catch {
-    // Fall back gracefully if CSE endpoint blocks or times out
+    // Fall back without guessing Diversified Financials
   }
 
-  return { name: fallbackShort, sector: "Diversified Financials" };
+  return { name: fallbackShort, sector: null, detected: false };
 }
 
 export async function POST(req: Request) {
   try {
     const body = await req.json();
-    const rawSymbol = typeof body?.symbol === "string" ? body.symbol.trim().toUpperCase() : "";
+    const rawSymbol =
+      typeof body?.symbol === "string" ? body.symbol.trim().toUpperCase() : "";
 
     if (!rawSymbol) {
-      return NextResponse.json({ error: "CSE symbol is required." }, { status: 400 });
+      return NextResponse.json(
+        { error: "CSE symbol is required." },
+        { status: 400 }
+      );
     }
 
-    const meta = await fetchCseCompanyMeta(rawSymbol);
-    const sector =
+    const manualSector =
       typeof body?.sector === "string" && body.sector.trim()
-        ? body.sector.trim()
-        : meta.sector;
+        ? normalizeSector(body.sector) ?? body.sector.trim().toUpperCase()
+        : null;
+
+    const meta = await fetchCseCompanyMeta(rawSymbol);
+
+    // Priority: 1) User-selected sector, 2) Verified CSE GICS mapping, 3) Existing Supabase sector, 4) UNCLASSIFIED
+    let sector = manualSector ?? meta.sector;
+    if (!sector) {
+      const { data: existing } = await supabase
+        .from("companies")
+        .select("sector")
+        .eq("symbol", rawSymbol)
+        .maybeSingle();
+
+      if (existing?.sector && existing.sector !== "DIVERSIFIED FINANCIALS") {
+        sector = existing.sector;
+      } else {
+        sector = "UNCLASSIFIED";
+      }
+    }
+
     const shortCode = rawSymbol.split(".")[0] || rawSymbol;
 
     const { error: dbError } = await supabase.from("companies").upsert(
@@ -88,7 +168,7 @@ export async function POST(req: Request) {
     const workflow =
       process.env.GITHUB_WORKFLOW_FILE ||
       process.env.GITHUB_WORKFLOW ||
-      "sync-cse.yml";
+      "add_cse_company.yml";
 
     if (!token || !repo) {
       return NextResponse.json(
@@ -125,11 +205,19 @@ export async function POST(req: Request) {
       );
     }
 
+    const actionsUrl = `https://github.com/${repo}/actions`;
+
     return NextResponse.json({
       symbol: rawSymbol,
       name: meta.name,
       sector,
-      message: `Triggered sync workflow for ${rawSymbol} (${meta.name} · ${sector}). It will appear in Supabase in ~60-90 seconds.`,
+      sectorSource: manualSector
+        ? "manual"
+        : meta.detected
+          ? "cse_auto"
+          : "fallback",
+      actionsUrl,
+      message: `Triggered sync for ${rawSymbol} (${meta.name} · ${sector}). Watching Supabase...`,
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : "Unexpected error";
