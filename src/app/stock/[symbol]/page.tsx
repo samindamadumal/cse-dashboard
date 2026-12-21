@@ -5,7 +5,8 @@ import { useParams } from "next/navigation";
 import Link from "next/link";
 import { ArrowLeft } from "lucide-react";
 import { supabase } from "@/lib/supabase";
-import { DailyValuation, AnnualSummary5Y, FinancialStatement } from "@/lib/types";
+import { Company, DailyValuation, AnnualSummary5Y, FinancialStatement } from "@/lib/types";
+import { getRatioTier } from "@/lib/sectorBenchmarks";
 import { getTierBorder, TierPill } from "@/components/TierBadge";
 import ValuationCharts from "@/components/ValuationCharts";
 import DcfCalculator from "@/components/DcfCalculator";
@@ -16,6 +17,7 @@ function StockDetailContent() {
   const rawSymbol = Array.isArray(params?.symbol) ? params.symbol[0] : params?.symbol;
   const symbol = rawSymbol ? decodeURIComponent(String(rawSymbol)) : "";
 
+  const [company, setCompany] = useState<Company | null>(null);
   const [latest, setLatest] = useState<DailyValuation | null>(null);
   const [series, setSeries] = useState<AnnualSummary5Y[]>([]);
   const [stmts, setStmts] = useState<FinancialStatement[]>([]);
@@ -31,7 +33,12 @@ function StockDetailContent() {
 
     async function load() {
       setLoading(true);
-      const [{ data: vals }, { data: s5y }, { data: fs }] = await Promise.all([
+      const [{ data: comp }, { data: vals }, { data: s5y }, { data: fs }] = await Promise.all([
+        supabase
+          .from("companies")
+          .select("symbol, name, sector")
+          .eq("symbol", symbol)
+          .maybeSingle(),
         supabase
           .from("daily_valuations")
           .select("*")
@@ -53,6 +60,7 @@ function StockDetailContent() {
 
       if (cancelled) return;
 
+      setCompany((comp as Company) || null);
       setLatest((vals?.[0] as DailyValuation) || null);
       setSeries((s5y as AnnualSummary5Y[]) || []);
       setStmts((fs as FinancialStatement[]) || []);
@@ -68,17 +76,18 @@ function StockDetailContent() {
   if (loading) return <div className="py-12 text-center text-slate-400">Loading {symbol}...</div>;
   if (!latest) return <div className="py-12 text-center text-rose-400">No valuation data found for {symbol}.</div>;
 
+  const sector = company?.sector;
   const tiers = latest.color_tiers || {};
   const cards = [
     ["Market Price", latest.market_price != null ? `LKR ${latest.market_price.toFixed(2)}` : "—", null],
     ["TTM EPS", latest.ttm_eps?.toFixed(2) ?? "—", null],
     ["NAV / Share", latest.nav_per_share?.toFixed(2) ?? "—", null],
-    ["P/E Ratio", latest.pe?.toFixed(2) ?? "—", tiers.pe],
-    ["P/BV Ratio", latest.pbv?.toFixed(2) ?? "—", tiers.pbv],
-    ["ROE %", latest.roe_pct != null ? `${latest.roe_pct.toFixed(1)}%` : "—", tiers.roe_pct],
-    ["Debt / Equity", latest.debt_to_equity?.toFixed(2) ?? "—", tiers.debt_to_equity],
-    ["Current Ratio", latest.current_ratio?.toFixed(2) ?? "—", tiers.current_ratio],
-    ["FCF / Share", latest.fcf_per_share?.toFixed(2) ?? "—", tiers.fcf_per_share],
+    ["P/E Ratio", latest.pe?.toFixed(2) ?? "—", getRatioTier("pe", latest.pe, sector) ?? tiers.pe],
+    ["P/BV Ratio", latest.pbv?.toFixed(2) ?? "—", getRatioTier("pbv", latest.pbv, sector) ?? tiers.pbv],
+    ["ROE %", latest.roe_pct != null ? `${latest.roe_pct.toFixed(1)}%` : "—", getRatioTier("roe_pct", latest.roe_pct, sector) ?? tiers.roe_pct],
+    ["Debt / Equity", latest.debt_to_equity?.toFixed(2) ?? "—", getRatioTier("debt_to_equity", latest.debt_to_equity, sector) ?? tiers.debt_to_equity],
+    ["Current Ratio", latest.current_ratio?.toFixed(2) ?? "—", getRatioTier("current_ratio", latest.current_ratio, sector) ?? tiers.current_ratio],
+    ["FCF / Share", latest.fcf_per_share?.toFixed(2) ?? "—", getRatioTier("fcf_per_share", latest.fcf_per_share, sector) ?? tiers.fcf_per_share],
   ] as const;
 
   return (
@@ -88,10 +97,21 @@ function StockDetailContent() {
           <Link href="/" className="mb-2 inline-flex items-center gap-1 text-xs text-slate-400 hover:text-white">
             <ArrowLeft className="h-3.5 w-3.5" /> Back to Screener
           </Link>
-          <h1 className="text-3xl font-bold text-white">{latest.symbol}</h1>
-          <p className="text-xs text-slate-400">
-            CSV Price Match: <span className="text-slate-200">{latest.symbol_matched_in_csv ?? latest.symbol}</span> · As of{" "}
-            <span className="text-slate-200">{latest.as_of_date}</span> · Consolidated Group Figures
+          <div className="flex flex-wrap items-center gap-3">
+            <h1 className="text-2xl font-bold tracking-tight text-white sm:text-3xl">
+              {company?.name ?? latest.symbol}
+            </h1>
+            {company?.sector && (
+              <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-0.5 text-xs font-medium text-emerald-300">
+                {company.sector}
+              </span>
+            )}
+          </div>
+          <p className="mt-1 text-xs text-slate-400">
+            <span className="font-mono font-semibold text-slate-200">{latest.symbol}</span>
+            {" · "}CSV Match: <span className="text-slate-200">{latest.symbol_matched_in_csv ?? latest.symbol}</span>
+            {" · "}As of <span className="text-slate-200">{latest.as_of_date}</span>
+            {" · "}Consolidated Group Figures
           </p>
         </div>
       </div>
