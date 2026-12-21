@@ -80,12 +80,19 @@ export async function POST(req: Request) {
     }
 
     const token = process.env.GITHUB_TOKEN;
-    const repo = process.env.GITHUB_REPO || "samindamadumal/cse-dashboard";
-    const workflow = process.env.GITHUB_WORKFLOW || "sync-cse.yml";
+    const repo =
+      process.env.GITHUB_REPO ||
+      (process.env.GITHUB_REPO_OWNER && process.env.GITHUB_REPO_NAME
+        ? `${process.env.GITHUB_REPO_OWNER}/${process.env.GITHUB_REPO_NAME}`
+        : process.env.GITHUB_REPO_NAME);
+    const workflow =
+      process.env.GITHUB_WORKFLOW_FILE ||
+      process.env.GITHUB_WORKFLOW ||
+      "sync-cse.yml";
 
-    if (!token) {
+    if (!token || !repo) {
       return NextResponse.json(
-        { error: "Missing GITHUB_TOKEN in environment variables." },
+        { error: "Missing GITHUB_TOKEN or GitHub repository env vars." },
         { status: 500 }
       );
     }
