@@ -39,10 +39,22 @@ export interface AnnualSummary5Y {
 export interface FinancialStatement {
   symbol: string;
   period_end: string;
-  statement_type?: string;
+  period_months?: number | null;
+  report_type?: string | null;
+  statement_type?: string | null;
   revenue: number | null;
   pat_equity_holders: number | null;
-  eps: number | null;
-  total_liabilities: number | null;
+  basic_eps_cumulative: number | null;
+  eps?: number | null;
+  dps_per_share?: number | null;
+  total_assets?: number | null;
+  total_equity?: number | null;
+  equity_attributable_to_owners?: number | null;
+  total_debt?: number | null;
+  total_liabilities?: number | null;
+  current_assets?: number | null;
+  current_liabilities?: number | null;
   nav_per_share: number | null;
+  operating_cash_flow?: number | null;
+  capex_total?: number | null;
 }

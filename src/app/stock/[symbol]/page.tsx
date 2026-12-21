@@ -125,7 +125,7 @@ function StockDetailContent() {
               <th className="px-4 py-2.5">Type</th>
               <th className="px-4 py-2.5 text-right">Revenue (LKR M)</th>
               <th className="px-4 py-2.5 text-right">PAT (LKR M)</th>
-              <th className="px-4 py-2.5 text-right">EPS</th>
+              <th className="px-4 py-2.5 text-right">EPS (Cum.)</th>
               <th className="px-4 py-2.5 text-right">NAV / Sh</th>
             </tr>
           </thead>
@@ -133,14 +133,23 @@ function StockDetailContent() {
             {stmts.map((s, idx) => (
               <tr key={`${s.period_end}-${idx}`} className="hover:bg-slate-800/40">
                 <td className="px-4 py-2.5 font-medium text-white">{s.period_end}</td>
-                <td className="px-4 py-2.5 text-slate-400">{s.statement_type ?? "GROUP"}</td>
+                <td className="px-4 py-2.5 text-slate-400">
+                  {s.report_type ?? s.statement_type ?? "GROUP"}
+                  {s.period_months ? ` · ${s.period_months}M` : ""}
+                </td>
                 <td className="px-4 py-2.5 text-right font-mono">
                   {s.revenue != null ? (s.revenue / 1e6).toFixed(2) : "—"}
                 </td>
                 <td className="px-4 py-2.5 text-right font-mono">
                   {s.pat_equity_holders != null ? (s.pat_equity_holders / 1e6).toFixed(2) : "—"}
                 </td>
-                <td className="px-4 py-2.5 text-right font-mono">{s.eps?.toFixed(2) ?? "—"}</td>
+                <td className="px-4 py-2.5 text-right font-mono">
+                  {s.basic_eps_cumulative != null
+                    ? s.basic_eps_cumulative.toFixed(2)
+                    : s.eps != null
+                      ? s.eps.toFixed(2)
+                      : "—"}
+                </td>
                 <td className="px-4 py-2.5 text-right font-mono">{s.nav_per_share?.toFixed(2) ?? "—"}</td>
               </tr>
             ))}
