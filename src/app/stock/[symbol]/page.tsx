@@ -14,7 +14,24 @@ import CompanyNotes from "@/components/CompanyNotes";
 
 type BasisKind = "consolidated" | "company" | "unknown";
 
-function pickSeriesWithFallback(
+function normalizeBasisTag(raw: unknown): BasisKind {
+  const tag = String(raw ?? "").trim().toUpperCase();
+  if (!tag) return "unknown";
+  if (tag.includes("CONSOL") || tag.includes("GROUP")) return "consolidated";
+  if (tag.includes("COMPANY") || tag.includes("STANDALONE") || tag.includes("BANK")) {
+    return "company";
+  }
+  return "unknown";
+}
+
+function hasNumericSeriesData(row: AnnualSummary5Y): boolean {
+  const rec = row as unknown as Record<string, unknown>;
+  return [rec.revenue, rec.pat, rec.eps, rec.dps, rec.equity].some(
+    (v) => typeof v === "number" && Number.isFinite(v)
+  );
+}
+
+function pickChartSeries(
   rows: AnnualSummary5Y[],
   stmts: FinancialStatement[],
   sector?: string | null
@@ -23,84 +40,128 @@ function pickSeriesWithFallback(
   basis: BasisKind;
   label: string;
   shortLabel: string;
+  spanLabel: string;
 } {
   const isBank = (sector || "").toUpperCase().includes("BANK");
+  const validRows = rows.filter(hasNumericSeriesData);
 
-  const getBasis = (row: Record<string, unknown>): BasisKind => {
-    const tag = String(
-      row.report_basis ?? row.basis ?? row.statement_type ?? row.report_type ?? ""
-    ).toUpperCase();
-    if (tag.includes("CONSOL") || tag.includes("GROUP")) return "consolidated";
-    if (tag.includes("COMPANY") || tag.includes("STANDALONE") || tag.includes("BANK")) {
-      return "company";
-    }
-    return "unknown";
-  };
-
-  const hasNumericData = (r: AnnualSummary5Y) => {
+  const consolidatedRows = validRows.filter((r) => {
     const rec = r as unknown as Record<string, unknown>;
-    return [rec.revenue, rec.pat, rec.eps, rec.dps, rec.equity].some(
-      (v) => typeof v === "number" && Number.isFinite(v)
+    return (
+      normalizeBasisTag(rec.report_basis ?? rec.basis ?? rec.statement_type ?? rec.report_type) ===
+      "consolidated"
     );
-  };
+  });
 
-  const validRows = rows.filter(hasNumericData);
-  const consolidatedRows = validRows.filter(
-    (r) => getBasis(r as unknown as Record<string, unknown>) === "consolidated"
-  );
-  const companyRows = validRows.filter(
-    (r) => getBasis(r as unknown as Record<string, unknown>) === "company"
-  );
+  const companyRows = validRows.filter((r) => {
+    const rec = r as unknown as Record<string, unknown>;
+    return (
+      normalizeBasisTag(rec.report_basis ?? rec.basis ?? rec.statement_type ?? rec.report_type) ===
+      "company"
+    );
+  });
+
+  // Prefer Consolidated 5Y/10Y history when present; otherwise fall back to Company/Bank history
+  let chosenRows: AnnualSummary5Y[] = [];
+  let basis: BasisKind = "unknown";
 
   if (consolidatedRows.length > 0) {
-    return {
-      filteredSeries: consolidatedRows,
-      basis: "consolidated",
-      label: "Consolidated (Group) Figures",
-      shortLabel: "Consolidated (Group)",
-    };
-  }
-
-  if (companyRows.length > 0) {
-    return {
-      filteredSeries: companyRows,
-      basis: "company",
-      label: isBank ? "Company (Bank) Figures" : "Company (Standalone) Figures",
-      shortLabel: isBank ? "Company (Bank)" : "Company (Standalone)",
-    };
-  }
-
-  if (validRows.length > 0) {
+    chosenRows = consolidatedRows;
+    basis = "consolidated";
+  } else if (companyRows.length > 0) {
+    chosenRows = companyRows;
+    basis = "company";
+  } else if (validRows.length > 0) {
+    chosenRows = validRows;
     const stmtTags = stmts
-      .map((s) => String(s.report_type ?? s.statement_type ?? "").toUpperCase())
-      .filter(Boolean);
-    const stmtIsCompanyOnly =
-      stmtTags.some((t) => t.includes("COMPANY") || t.includes("STANDALONE") || t.includes("BANK")) &&
-      !stmtTags.some((t) => t.includes("GROUP") || t.includes("CONSOL"));
+      .map((s) => normalizeBasisTag(s.report_type ?? s.statement_type))
+      .filter((t) => t !== "unknown");
+    const hasGroupStmt = stmtTags.includes("consolidated");
+    const hasCompanyStmt = stmtTags.includes("company");
 
-    if (stmtIsCompanyOnly || isBank) {
-      return {
-        filteredSeries: validRows,
-        basis: "company",
-        label: isBank ? "Company (Bank) Figures" : "Company (Standalone) Figures",
-        shortLabel: isBank ? "Company (Bank)" : "Company (Standalone)",
-      };
+    if (hasGroupStmt && !hasCompanyStmt) {
+      basis = "consolidated";
+    } else if (hasCompanyStmt || isBank) {
+      basis = "company";
+    } else {
+      basis = "company";
     }
+  }
 
+  if (chosenRows.length === 0) {
     return {
-      filteredSeries: validRows,
-      basis: "consolidated",
-      label: "Consolidated (Group) Figures",
-      shortLabel: "Consolidated (Group)",
+      filteredSeries: [],
+      basis: "unknown",
+      label: "No 5Y / 10Y Summary Synced",
+      shortLabel: "No 5Y/10Y Data",
+      spanLabel: "No historical summary",
     };
   }
 
+  // Keep up to the most recent 10 fiscal years (10Y if available, else 5Y/available)
+  const ordered = [...chosenRows].sort((a, b) =>
+    String(a.period_end).localeCompare(String(b.period_end))
+  );
+  const windowed = ordered.slice(-10);
+  const count = windowed.length;
+  const span = count >= 8 ? "10Y" : count >= 4 ? "5Y" : `${count}Y`;
+
+  if (basis === "consolidated") {
+    return {
+      filteredSeries: windowed,
+      basis: "consolidated",
+      label: `Consolidated (${span} Summary)`,
+      shortLabel: `Consolidated (${span})`,
+      spanLabel: `Consolidated ${span}`,
+    };
+  }
+
+  const entity = isBank ? "Bank" : "Company";
   return {
-    filteredSeries: [],
-    basis: "unknown",
-    label: "Summary Basis Pending",
-    shortLabel: "No 5Y/10Y Data",
+    filteredSeries: windowed,
+    basis: "company",
+    label: `${entity} (${span} Summary)`,
+    shortLabel: `${entity} (${span})`,
+    spanLabel: `${entity} ${span}`,
   };
+}
+
+function resolveValuationBasis(
+  latest: DailyValuation,
+  stmts: FinancialStatement[],
+  chartBasis: BasisKind,
+  sector?: string | null
+): { label: string; isFallback: boolean } {
+  const isBank = (sector || "").toUpperCase().includes("BANK");
+  const latestRec = latest as unknown as Record<string, unknown>;
+  const latestTag = normalizeBasisTag(
+    latestRec.report_basis ?? latestRec.basis ?? latestRec.statement_type
+  );
+
+  if (latestTag === "consolidated") {
+    return { label: "Consolidated Ratios", isFallback: false };
+  }
+  if (latestTag === "company") {
+    return {
+      label: isBank ? "Bank Ratios (Standalone)" : "Company Ratios (Standalone)",
+      isFallback: true,
+    };
+  }
+
+  const stmtTags = stmts
+    .map((s) => normalizeBasisTag(s.report_type ?? s.statement_type))
+    .filter((t) => t !== "unknown");
+  if (stmtTags.includes("consolidated")) {
+    return { label: "Consolidated Ratios", isFallback: false };
+  }
+  if (stmtTags.includes("company") || isBank || chartBasis === "company") {
+    return {
+      label: isBank ? "Bank Ratios (Standalone)" : "Company Ratios (Standalone)",
+      isFallback: true,
+    };
+  }
+
+  return { label: "Consolidated / Latest Ratios", isFallback: false };
 }
 
 function StockDetailContent() {
@@ -169,7 +230,8 @@ function StockDetailContent() {
 
   const sector = company?.sector;
   const tiers = latest.color_tiers || {};
-  const basisInfo = pickSeriesWithFallback(series, stmts, sector);
+  const chartInfo = pickChartSeries(series, stmts, sector);
+  const valuationBasis = resolveValuationBasis(latest, stmts, chartInfo.basis, sector);
 
   const cards = [
     ["Market Price", latest.market_price != null ? `LKR ${latest.market_price.toFixed(2)}` : "—", null],
@@ -201,21 +263,22 @@ function StockDetailContent() {
             )}
             <span
               className={`rounded-full border px-3 py-0.5 text-xs font-medium ${
-                basisInfo.basis === "consolidated"
+                chartInfo.basis === "consolidated"
                   ? "border-sky-500/30 bg-sky-500/10 text-sky-300"
-                  : basisInfo.basis === "company"
+                  : chartInfo.basis === "company"
                     ? "border-amber-500/30 bg-amber-500/10 text-amber-200"
                     : "border-slate-700 bg-slate-800/80 text-slate-300"
               }`}
             >
-              {basisInfo.shortLabel}
+              Charts: {chartInfo.shortLabel}
             </span>
           </div>
           <p className="mt-1 text-xs text-slate-400">
             <span className="font-mono font-semibold text-slate-200">{latest.symbol}</span>
             {" · "}CSV Match: <span className="text-slate-200">{latest.symbol_matched_in_csv ?? latest.symbol}</span>
             {" · "}As of <span className="text-slate-200">{latest.as_of_date}</span>
-            {" · "}{basisInfo.label}
+            {" · "}{valuationBasis.label}
+            {" · "}{chartInfo.label}
           </p>
         </div>
       </div>
@@ -233,22 +296,22 @@ function StockDetailContent() {
       </div>
 
       <div className="space-y-2">
-        {basisInfo.filteredSeries.length === 0 ? (
+        {chartInfo.filteredSeries.length === 0 ? (
           <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-6 text-center text-xs text-slate-400">
-            No 5Y / 10Y summary figures have been synced for {latest.symbol} yet. Run the sync workflow to populate historical charts.
+            No Consolidated or Company 5Y / 10Y summary rows are in <code className="text-slate-200">annual_summary_5y</code> for {latest.symbol} yet.
           </div>
         ) : (
           <>
-            {basisInfo.filteredSeries.length === 1 && (
+            {chartInfo.filteredSeries.length === 1 && (
               <div className="text-xs text-amber-300">
-                Showing 1 available fiscal year ({basisInfo.shortLabel}). Add more annual report years to display a full multi-year trend.
+                Showing 1 available fiscal year ({chartInfo.spanLabel}). Sync remaining annual report years to plot a full 5Y/10Y trend.
               </div>
             )}
-            <ValuationCharts data={basisInfo.filteredSeries} />
+            <ValuationCharts data={chartInfo.filteredSeries} />
           </>
         )}
         <p className="text-[11px] text-slate-400">
-          Figures reflect Consolidated (Group) summaries where available; otherwise Company (Standalone/Bank) summaries from annual reports, normalized to LKR millions.
+          Ratio cards prioritize Consolidated/Group figures when available; historical charts use Consolidated 5Y/10Y summaries first and automatically fall back to Company/Bank 5Y/10Y summaries when Consolidated history is unavailable.
         </p>
       </div>
 
@@ -276,7 +339,7 @@ function StockDetailContent() {
               <tr key={`${s.period_end}-${idx}`} className="hover:bg-slate-800/40">
                 <td className="px-4 py-2.5 font-medium text-white">{s.period_end}</td>
                 <td className="px-4 py-2.5 text-slate-400">
-                  {s.report_type ?? s.statement_type ?? basisInfo.shortLabel}
+                  {s.report_type ?? s.statement_type ?? chartInfo.spanLabel}
                   {s.period_months ? ` · ${s.period_months}M` : ""}
                 </td>
                 <td className="px-4 py-2.5 text-right font-mono">
