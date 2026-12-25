@@ -12,6 +12,50 @@ import ValuationCharts from "@/components/ValuationCharts";
 import DcfCalculator from "@/components/DcfCalculator";
 import CompanyNotes from "@/components/CompanyNotes";
 
+function detectReportBasis(
+  series: AnnualSummary5Y[],
+  stmts: FinancialStatement[],
+  sector?: string | null
+): {
+  basis: "consolidated" | "company";
+  label: string;
+  shortLabel: string;
+} {
+  const isBank = (sector || "").toUpperCase().includes("BANK");
+
+  // Check if any row in annual_summary_5y or financial_statements explicitly tags basis/type
+  const rawSeriesTags = series
+    .map((r) => {
+      const rec = r as unknown as Record<string, unknown>;
+      return String(rec.basis ?? rec.report_basis ?? rec.statement_type ?? rec.report_type ?? "").toUpperCase();
+    })
+    .filter(Boolean);
+
+  const rawStmtTags = stmts
+    .map((s) => String(s.report_type ?? s.statement_type ?? "").toUpperCase())
+    .filter(Boolean);
+
+  const allTags = [...rawSeriesTags, ...rawStmtTags];
+  const hasGroup = allTags.some((t) => t.includes("GROUP") || t.includes("CONSOL"));
+  const hasCompanyOnly =
+    allTags.some((t) => t.includes("COMPANY") || t.includes("STANDALONE") || t.includes("BANK")) &&
+    !hasGroup;
+
+  if (hasCompanyOnly) {
+    return {
+      basis: "company",
+      label: isBank ? "Company (Bank) Figures" : "Company (Standalone) Figures",
+      shortLabel: isBank ? "Company (Bank)" : "Company (Standalone)",
+    };
+  }
+
+  return {
+    basis: "consolidated",
+    label: "Consolidated (Group) Figures",
+    shortLabel: "Consolidated (Group)",
+  };
+}
+
 function StockDetailContent() {
   const params = useParams<{ symbol?: string | string[] }>();
   const rawSymbol = Array.isArray(params?.symbol) ? params.symbol[0] : params?.symbol;
@@ -78,6 +122,8 @@ function StockDetailContent() {
 
   const sector = company?.sector;
   const tiers = latest.color_tiers || {};
+  const basisInfo = detectReportBasis(series, stmts, sector);
+
   const cards = [
     ["Market Price", latest.market_price != null ? `LKR ${latest.market_price.toFixed(2)}` : "—", null],
     ["TTM EPS", latest.ttm_eps?.toFixed(2) ?? "—", null],
@@ -106,12 +152,21 @@ function StockDetailContent() {
                 {company.sector}
               </span>
             )}
+            <span
+              className={`rounded-full border px-3 py-0.5 text-xs font-medium ${
+                basisInfo.basis === "consolidated"
+                  ? "border-sky-500/30 bg-sky-500/10 text-sky-300"
+                  : "border-amber-500/30 bg-amber-500/10 text-amber-200"
+              }`}
+            >
+              {basisInfo.shortLabel}
+            </span>
           </div>
           <p className="mt-1 text-xs text-slate-400">
             <span className="font-mono font-semibold text-slate-200">{latest.symbol}</span>
             {" · "}CSV Match: <span className="text-slate-200">{latest.symbol_matched_in_csv ?? latest.symbol}</span>
             {" · "}As of <span className="text-slate-200">{latest.as_of_date}</span>
-            {" · "}Consolidated Group Figures
+            {" · "}{basisInfo.label}
           </p>
         </div>
       </div>
@@ -128,7 +183,25 @@ function StockDetailContent() {
         ))}
       </div>
 
-      <ValuationCharts data={series} />
+      <div className="space-y-2">
+        {series.length === 0 ? (
+          <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-6 text-center text-xs text-slate-400">
+            No 5Y / 10Y summary figures have been synced for {latest.symbol} yet. Run the sync workflow to populate historical charts.
+          </div>
+        ) : (
+          <>
+            {series.length === 1 && (
+              <div className="text-xs text-amber-300">
+                Showing 1 available fiscal year ({basisInfo.shortLabel}). Add more annual report years to display a full multi-year trend.
+              </div>
+            )}
+            <ValuationCharts data={series} />
+          </>
+        )}
+        <p className="text-[11px] text-slate-400">
+          Figures reflect Consolidated (Group) summaries where available; otherwise Company (Standalone/Bank) summaries from annual reports, normalized to LKR millions.
+        </p>
+      </div>
 
       <CompanyNotes symbol={symbol} />
 
@@ -154,7 +227,7 @@ function StockDetailContent() {
               <tr key={`${s.period_end}-${idx}`} className="hover:bg-slate-800/40">
                 <td className="px-4 py-2.5 font-medium text-white">{s.period_end}</td>
                 <td className="px-4 py-2.5 text-slate-400">
-                  {s.report_type ?? s.statement_type ?? "GROUP"}
+                  {s.report_type ?? s.statement_type ?? basisInfo.shortLabel}
                   {s.period_months ? ` · ${s.period_months}M` : ""}
                 </td>
                 <td className="px-4 py-2.5 text-right font-mono">
