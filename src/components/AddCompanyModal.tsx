@@ -4,24 +4,7 @@ import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { ExternalLink, Loader2, Plus, X } from "lucide-react";
 import { supabase } from "@/lib/supabase";
-
-const SECTOR_OPTIONS = [
-  "BANKS",
-  "DIVERSIFIED FINANCIALS",
-  "PLANTATION",
-  "FOOD, BEVERAGE & TOBACCO",
-  "MANUFACTURING",
-  "CONSUMER DURABLES & APPAREL",
-  "RETAIL",
-  "CAPITAL GOODS",
-  "DIVERSIFIED CONGLOMERATES",
-  "REAL ESTATE",
-  "HEALTH CARE",
-  "UTILITIES",
-  "TELECOMMUNICATIONS",
-  "ENERGY",
-  "TRANSPORTATION",
-] as const;
+import { ALL_SECTOR_OPTIONS } from "@/lib/sectors";
 
 interface AddCompanyModalProps {
   open?: boolean;
@@ -239,7 +222,7 @@ export default function AddCompanyModal({
                 onChange={(e) => setSector(e.target.value)}
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-white outline-none focus:border-emerald-400"
               >
-                {SECTOR_OPTIONS.map((opt) => (
+                {ALL_SECTOR_OPTIONS.map((opt) => (
                   <option key={opt} value={opt}>
                     {opt}
                   </option>

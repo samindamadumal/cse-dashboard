@@ -5,6 +5,7 @@ import Link from "next/link";
 import { supabase } from "@/lib/supabase";
 import { DailyValuation, Company } from "@/lib/types";
 import { getRatioBoxClass, getRatioTier, RatioKey } from "@/lib/ratioColors";
+import { normalizeSector } from "@/lib/sectors";
 
 type Row = DailyValuation & { sector: string };
 
@@ -137,7 +138,7 @@ export default function ScreenerPage() {
 
       const sectorMap = new Map<string, string>();
       (companies as Company[] | null)?.forEach((c) =>
-        sectorMap.set(c.symbol, c.sector)
+        sectorMap.set(c.symbol, normalizeSector(c.sector))
       );
 
       const latestMap = new Map<string, Row>();
@@ -145,7 +146,7 @@ export default function ScreenerPage() {
         if (!latestMap.has(v.symbol)) {
           latestMap.set(v.symbol, {
             ...v,
-            sector: sectorMap.get(v.symbol) || "UNCLASSIFIED",
+            sector: normalizeSector(sectorMap.get(v.symbol) || "UNCLASSIFIED"),
           });
         }
       });
@@ -175,9 +176,9 @@ export default function ScreenerPage() {
       }
 
       const sectors: string[] = Array.isArray(data.sectors)
-        ? data.sectors.map((s: unknown) => String(s).toUpperCase())
+        ? data.sectors.map((s: unknown) => normalizeSector(String(s)))
         : data.sector
-        ? [String(data.sector).toUpperCase()]
+        ? [normalizeSector(String(data.sector))]
         : [];
 
       const shareClass: ShareClass =
@@ -263,9 +264,9 @@ export default function ScreenerPage() {
       }
       if (aiFilter) {
         if (aiFilter.sectors.length > 0) {
-          const rowSector = r.sector.toUpperCase();
-          const matchedSector = aiFilter.sectors.some((s) =>
-            rowSector.includes(s)
+          const rowSector = normalizeSector(r.sector);
+          const matchedSector = aiFilter.sectors.some(
+            (s) => rowSector === s || rowSector.includes(s)
           );
           if (!matchedSector) return false;
         }
