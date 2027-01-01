@@ -1,11 +1,23 @@
+import type { Metadata, Viewport } from "next";
 import "./globals.css";
 import Link from "next/link";
 import AddCompanyModal from "@/components/AddCompanyModal";
 import { BarChart3, Layers, Search } from "lucide-react";
 
-export const metadata = {
-  title: "CSE Equity Intelligence",
+export const viewport: Viewport = {
+  themeColor: "#020617",
+  colorScheme: "dark",
+  viewportFit: "cover",
+};
+
+export const metadata: Metadata = {
+  title: "CSE Pulse",
   description: "Fundamental analysis & daily valuation screener for the Colombo Stock Exchange",
+  appleWebApp: {
+    capable: true,
+    title: "CSE Pulse",
+    statusBarStyle: "black-translucent",
+  },
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
